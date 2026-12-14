@@ -28,6 +28,7 @@ import org.springframework.web.server.NotAcceptableStatusException;
 import org.springframework.web.server.ServerWebExchange;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.fail;
 
 /**
  * Unit tests for {@link ParameterContentTypeResolver}.
@@ -52,6 +53,21 @@ public class ParameterContentTypeResolverTests {
 		assertEquals(0, mediaTypes.size());
 	}
 
+	@Test(expected = NotAcceptableStatusException.class)
+	public void noMatchForInvalidKey() {
+		ParameterContentTypeResolver resolver = new ParameterContentTypeResolver(Collections.emptyMap());
+		resolver.resolveMediaTypes(createExchange("not.json"));
+	}
+
+	@Test
+	public void resolveRegisteredKeyWithDot() {
+		Map<String, MediaType> mapping = Collections.singletonMap("custom.json", MediaType.APPLICATION_JSON);
+		ParameterContentTypeResolver resolver = new ParameterContentTypeResolver(mapping);
+		List<MediaType> mediaTypes = resolver.resolveMediaTypes(createExchange("custom.json"));
+
+		assertEquals(Collections.singletonList(MediaType.APPLICATION_JSON), mediaTypes);
+	}
+
 	@Test
 	public void resolveKeyFromRegistrations() {
 		ServerWebExchange exchange = createExchange("html");
@@ -74,6 +90,22 @@ public class ParameterContentTypeResolverTests {
 		List<MediaType> mediaTypes = resolver.resolveMediaTypes(exchange);
 
 		assertEquals(Collections.singletonList(new MediaType("application", "vnd.ms-excel")), mediaTypes);
+	}
+
+	@Test
+	public void resolveKeyThroughMediaTypeFactoryDoesNotAddMapping() {
+		Map<String, MediaType> mapping = Collections.singletonMap("json", MediaType.APPLICATION_JSON);
+		ParameterContentTypeResolver resolver = new ParameterContentTypeResolver(mapping);
+
+		assertEquals(Collections.singletonList(new MediaType("application", "vnd.ms-excel")),
+				resolver.resolveMediaTypes(createExchange("xls")));
+		try {
+			resolver.resolveMediaTypes(createExchange("blah"));
+			fail("Expected NotAcceptableStatusException");
+		}
+		catch (NotAcceptableStatusException ex) {
+			assertEquals(Collections.singletonList(MediaType.APPLICATION_JSON), ex.getSupportedMediaTypes());
+		}
 	}
 
 	@Test // SPR-13747
