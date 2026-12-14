@@ -1,0 +1,274 @@
+name: "Seal build (spring-webflux jar + framework test suite)"
+
+# Authored for the sealed build: upstream 5.1.x has no GitHub Actions workflow that
+# builds or tests (its CI was Bamboo at build.spring.io running `./gradlew build` on JDK 8).
+# This file builds the spring-webflux jar and runs the framework's test suites, one module
+# group per leg, on the project's own Gradle wrapper (4.10.3) and JDK 8.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Gradle test selector, e.g. ':spring-webflux:test --tests org.springframework.web.reactive.resource.ResourceWebHandlerTests'. Empty runs the full suite."
+        required: false
+        default: ""
+
+env:
+  GRADLE_ARGS: >-
+    --no-daemon --console=plain --stacktrace --max-workers=4
+    -Dorg.gradle.jvmargs=-Xmx3g
+    -PtestGroups=performance,long_running,jmxmp
+
+jobs:
+  build-and-test:
+    name: "${{ matrix.leg }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ${{ fromJSON(inputs.test-filter == '' && '["core","beans-aop","context","data","messaging","web","webflux","webmvc","test"]' || '["webflux"]') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: gradle
+
+      - name: Cache propdeps-plugin build
+        id: propdeps-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/io/spring/gradle/propdeps-plugin
+          key: propdeps-plugin-0.0.9-v1
+
+      - name: Build propdeps-plugin 0.0.9 from source (repo.spring.io/plugins-release is private now)
+        if: steps.propdeps-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          git clone --depth 1 --branch v0.0.9 https://github.com/spring-attic/propdeps-plugin /tmp/propdeps-plugin
+          cd /tmp/propdeps-plugin
+          # Artifactory publish plugin is publish-only and its build-info deps were repo.spring.io-only
+          sed -i '/com\.jfrog\.artifactory/d; /artifactory\.gradle/d' build.gradle
+          ./gradlew --no-daemon --console=plain install
+
+      - name: Repoint dead repo.spring.io repositories
+        shell: bash
+        run: |
+          # plugins-release (propdeps) -> locally installed propdeps + Gradle plugin portal + Central
+          sed -i '/repo\.spring\.io\/plugins-release/c\		mavenLocal(); maven { url "https://plugins.gradle.org/m2/" }; mavenCentral()' build.gradle
+          # libs-release -> Central + Red Hat GA (com.ibm.websphere:uow, an optional spring-tx dep, is only there)
+          sed -i '/repo\.spring\.io\/libs-release/c\		mavenCentral(); maven { url "https://maven.repository.redhat.com/ga/" }' build.gradle
+          if grep -rn "repo\.spring\.io" --include=*.gradle .; then
+            echo "ERROR: repo.spring.io still referenced" >&2
+            exit 1
+          fi
+
+      - name: Gradle init script (no checkstyle gate, test counts, skipped-test names, jmxmp/xerces test deps)
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/seal-test-results.gradle <<'INIT'
+          allprojects {
+              // Style gate, not a test: never executes the code under test.
+              tasks.withType(Checkstyle) { enabled = false }
+              afterEvaluate { p ->
+                  // TestGroup.JMXMP tests need the JMXMP connector (not in the JDK).
+                  if (p.path == ':spring-context') {
+                      p.dependencies { testRuntime 'org.glassfish.external:opendmk_jmxremote_optional_jar:1.0-b01-ea' }
+                  }
+                  // ServiceLoaderTests need a META-INF/services DocumentBuilderFactory provider.
+                  if (p.path == ':spring-beans') {
+                      p.dependencies { testRuntime 'xerces:xercesImpl:2.12.2' }
+                  }
+              }
+              tasks.withType(Test) {
+                  outputs.upToDateWhen { false }
+                  def testTask = it
+                  testLogging {
+                      events "failed"
+                      exceptionFormat "full"
+                  }
+                  afterTest { desc, result ->
+                      if (result.resultType == TestResult.ResultType.SKIPPED) {
+                          println("TEST SKIPPED [${project.path}]: ${desc.className} > ${desc.name}")
+                      }
+                  }
+                  afterSuite { desc, result ->
+                      if (desc.parent == null) {
+                          println("TEST SUMMARY [${testTask.path}]: ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped")
+                      }
+                  }
+              }
+          }
+          INIT
+
+      - name: Build and test
+        shell: bash
+        timeout-minutes: 35
+        run: |
+          set -o pipefail
+          mkdir -p seal-logs
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew $GRADLE_ARGS :spring-webflux:jar ${{ inputs.test-filter }} 2>&1 | tee seal-logs/gradle.log
+            exit 0
+          fi
+          case "${{ matrix.leg }}" in
+            core)      TASKS=":spring-core:test :spring-jcl:test" ;;
+            beans-aop) TASKS=":spring-beans:test :spring-aop:test :spring-aspects:test :spring-expression:test :spring-instrument:test" ;;
+            context)   TASKS=":spring-context:test :spring-context-indexer:test :spring-context-support:test" ;;
+            data)      TASKS=":spring-tx:test :spring-jdbc:test :spring-orm:test :spring-oxm:test :spring-jms:test" ;;
+            messaging) TASKS=":spring-messaging:test :spring-websocket:test" ;;
+            web)       TASKS=":spring-web:test" ;;
+            webflux)   TASKS=":spring-webflux:jar :spring-webflux:test" ;;
+            webmvc)    TASKS=":spring-webmvc:test" ;;
+            test)      TASKS=":spring-test:test :test" ;;
+            *) echo "unknown leg ${{ matrix.leg }}" >&2; exit 1 ;;
+          esac
+          ./gradlew $GRADLE_ARGS --continue $TASKS 2>&1 | tee seal-logs/gradle.log
+
+      - name: Upload spring-webflux jar
+        if: matrix.leg == 'webflux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-webflux-jar
+          path: |
+            spring-webflux/build/libs/spring-webflux-*.jar
+            !spring-webflux/build/libs/*-sources.jar
+            !spring-webflux/build/libs/*-javadoc.jar
+          if-no-files-found: error
+
+      - name: Test results (skipped-test reasons and totals)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cat > /tmp/seal_skip_report.py <<'PY'
+          import glob, os, re, sys
+
+          log = open("seal-logs/gradle.log", encoding="utf-8", errors="replace").read() if os.path.exists("seal-logs/gradle.log") else ""
+          skips = sorted(set(re.findall(r"^TEST SKIPPED \[[^\]]*\]: (.+?) > (.+)$", log, re.M)))
+          index = {}
+          for p in glob.glob("**/src/test/java/**/*.java", recursive=True) + glob.glob("**/src/test/kotlin/**/*.kt", recursive=True):
+              # (?:^|/) so the root project's own src/test (the `:test` task) is indexed too
+              m = re.search(r"(?:^|/)src/test/(?:java|kotlin)/(.+)\.(?:java|kt)$", p)
+              if m:
+                  index.setdefault(m.group(1).replace("/", "."), p)
+          ANN = re.compile(r"@(Disabled\w*|Ignore|Enabled\w*|IfProfileValue)\b.*")
+          ASSUME = re.compile(r"\b(assume\w*|Assumptions\.\w+|Assume\.\w+)\s*\(")
+
+          def read(path):
+              return open(path, encoding="utf-8", errors="replace").read().splitlines()
+
+          def method_name(raw):
+              n = raw.strip()
+              # parameterized names nest brackets, e.g. basicTest[server [x.JettyHttpServer@1]]
+              n = re.sub(r"\[.*$", "", n).strip()
+              n = re.sub(r"\(.*\)$", "", n).strip()
+              return n.strip("`").strip()
+
+          def parent_of(lines, path):
+              text = "\n".join(lines)
+              m = re.search(r"\bclass\s+\w+(?:<[^{]*?>)?\s+extends\s+([A-Z]\w*)", text) or re.search(r"\bclass\s+\w+.*?:\s*([A-Z]\w*)\(", text)
+              if not m:
+                  return None
+              parent = m.group(1)
+              imp = re.search(r"^import\s+([\w.]+\." + parent + r")\s*;?$", text, re.M)
+              if imp and imp.group(1) in index:
+                  return index[imp.group(1)]
+              for ext in (".java", ".kt"):
+                  cand = os.path.join(os.path.dirname(path), parent + ext)
+                  if os.path.exists(cand):
+                      return cand
+              return None
+
+          def find_method(path, name):
+              pat = re.compile(r"(void|fun)\s+`?" + re.escape(name) + r"`?\s*\(")
+              hops = 0
+              while path and hops < 5:
+                  lines = read(path)
+                  for i, l in enumerate(lines):
+                      if pat.search(l):
+                          return path, lines, i
+                  path = parent_of(lines, path)
+                  hops += 1
+              return None, None, None
+
+          def body_assumes(lines, start):
+              out, depth, seen = [], 0, False
+              for l in lines[start:start + 80]:
+                  if ASSUME.search(l):
+                      out.append(l.strip())
+                  depth += l.count("{") - l.count("}")
+                  if "{" in l:
+                      seen = True
+                  if seen and depth <= 0:
+                      break
+              return out
+
+          def class_reasons(lines, simple_names):
+              out = []
+              for s in simple_names:
+                  for i, l in enumerate(lines):
+                      if re.search(r"\b(class|interface)\s+" + re.escape(s) + r"\b", l):
+                          for a in lines[max(0, i - 8):i + 1]:
+                              if ANN.search(a) and not a.strip().startswith("import"):
+                                  out.append(a.strip())
+                          break
+              return out
+
+          def setup_assumes(lines):
+              out = []
+              for i, l in enumerate(lines):
+                  if re.search(r"@(BeforeEach|BeforeAll|Before|BeforeClass)\b", l):
+                      out += body_assumes(lines, i + 1)
+              return out
+
+          print("===== SKIPPED TEST REASONS (%d) =====" % len(skips))
+          for cls, raw in skips:
+              outer = cls.split("$")[0]
+              simple = [cls.split(".")[-1].split("$")[-1], outer.split(".")[-1]]
+              src = index.get(outer)
+              reason = ""
+              if src:
+                  name = method_name(raw)
+                  mpath, lines, i = find_method(src, name) if name else (None, None, None)
+                  if lines is not None:
+                      anns = [l.strip() for l in lines[max(0, i - 8):i + 1] if ANN.search(l)]
+                      if anns:
+                          reason = "; ".join(anns)
+                      else:
+                          a = body_assumes(lines, i)
+                          if a:
+                              reason = "assumption in test body not met: " + " ".join(a)
+                      if mpath != src and reason:
+                          reason = "inherited from %s: %s" % (os.path.basename(mpath), reason)
+                  slines = read(src)
+                  if not reason:
+                      c = class_reasons(slines, simple)
+                      if c:
+                          reason = "class-level: " + "; ".join(c)
+                  if not reason:
+                      ppath, plines, hops = parent_of(slines, src), None, 0
+                      while ppath and hops < 5 and not reason:
+                          plines = read(ppath)
+                          c = class_reasons(plines, [os.path.splitext(os.path.basename(ppath))[0]])
+                          if c:
+                              reason = "class-level, inherited from %s: %s" % (os.path.basename(ppath), "; ".join(c))
+                          ppath, hops = parent_of(plines, ppath), hops + 1
+                  if not reason:
+                      s = setup_assumes(slines)
+                      if not s and mpath and mpath != src:
+                          s = setup_assumes(read(mpath))
+                      if s:
+                          reason = "assumption in setup not met: " + " ".join(s)
+                  if not reason:
+                      a = [l.strip() for l in slines if ASSUME.search(l)]
+                      if a:
+                          reason = "assumption in class not met: " + " ".join(a[:3])
+              print("SKIPPED TEST %s > %s -- reason: %s" % (cls, raw, reason or "<no annotation/assumption found in %s>" % (src or "source not found")))
+          print("===== END SKIPPED TEST REASONS =====")
+          for line in re.findall(r"^TEST SUMMARY .*$", log, re.M):
+              print(line)
+          PY
+          python3 /tmp/seal_skip_report.py

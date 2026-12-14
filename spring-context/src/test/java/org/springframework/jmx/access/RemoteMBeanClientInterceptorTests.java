@@ -41,14 +41,9 @@ import org.springframework.util.SocketUtils;
  */
 public class RemoteMBeanClientInterceptorTests extends MBeanClientInterceptorTests {
 
-	private static final int SERVICE_PORT;
+	private int servicePort;
 
-	private static final String SERVICE_URL;
-
-	static {
-		SERVICE_PORT = SocketUtils.findAvailableTcpPort();
-		SERVICE_URL = "service:jmx:jmxmp://localhost:" + SERVICE_PORT;
-	}
+	private String serviceUrl;
 
 
 	private JMXConnectorServer connectorServer;
@@ -62,19 +57,23 @@ public class RemoteMBeanClientInterceptorTests extends MBeanClientInterceptorTes
 		Assume.group(TestGroup.JMXMP);
 		runTests = true;
 		super.onSetUp();
+		// Pick a fresh port per test: a class-wide static port can still be held by the
+		// previous test's just-stopped JMXMP connector, making the next bind fail.
+		this.servicePort = SocketUtils.findAvailableTcpPort();
+		this.serviceUrl = "service:jmx:jmxmp://localhost:" + this.servicePort;
 		this.connectorServer = JMXConnectorServerFactory.newJMXConnectorServer(getServiceUrl(), null, getServer());
 		try {
 			this.connectorServer.start();
 		}
 		catch (BindException ex) {
 			System.out.println("Skipping remote JMX tests because binding to local port ["
-					+ SERVICE_PORT + "] failed: " + ex.getMessage());
+					+ this.servicePort + "] failed: " + ex.getMessage());
 			runTests = false;
 		}
 	}
 
 	private JMXServiceURL getServiceUrl() throws MalformedURLException {
-		return new JMXServiceURL(SERVICE_URL);
+		return new JMXServiceURL(this.serviceUrl);
 	}
 
 	@Override
