@@ -152,6 +152,58 @@ public class CachingResourceResolverTests {
 		assertEquals(expected, actual);
 	}
 
+	@Test  // CVE-2026-22741
+	public void resolveResourceAcceptEncodingSubstringNotInCacheKey() throws IOException {
+
+		String file = "bar.css";
+		EncodedResourceResolverTests.createGzippedFile(file);
+
+		// A coding that merely contains a supported coding must not contribute to the key
+
+		MockHttpServletRequest request = new MockHttpServletRequest("GET", file);
+		request.addHeader("Accept-Encoding", "x-gzip, notbr, gzipx");
+		Resource expected = this.chain.resolveResource(request, file, this.locations);
+
+		assertSame(expected, this.cache.get(resourceKey(file)).get());
+		assertNull(this.cache.get(resourceKey(file + "+encoding=gzip")));
+		assertNull(this.cache.get(resourceKey(file + "+encoding=br")));
+		assertNull(this.cache.get(resourceKey(file + "+encoding=br,gzip")));
+	}
+
+	@Test  // CVE-2026-22741
+	public void resolveResourceAcceptEncodingSubstringDoesNotPoisonCache() throws IOException {
+
+		String file = "bar.css";
+		EncodedResourceResolverTests.createGzippedFile(file);
+
+		List<ResourceResolver> resolvers = new ArrayList<>();
+		resolvers.add(new CachingResourceResolver(this.cache));
+		resolvers.add(new EncodedResourceResolver());
+		resolvers.add(new PathResourceResolver());
+		ResourceResolverChain chain = new DefaultResourceResolverChain(resolvers);
+
+		// 1. Attacker request: "x-gzip" is not an accepted coding, so no encoded variant
+
+		MockHttpServletRequest request = new MockHttpServletRequest("GET", file);
+		request.addHeader("Accept-Encoding", "x-gzip");
+		Resource resolved = chain.resolveResource(request, file, this.locations);
+
+		assertFalse(resolved instanceof HttpResource);
+
+		// 2. The plain cache key must hold the plain resource, not the gzipped variant
+
+		Resource cached = (Resource) this.cache.get(resourceKey(file)).get();
+		assertFalse(cached instanceof HttpResource);
+		assertSame(resolved, cached);
+
+		// 3. A victim sending no Accept-Encoding still gets the unencoded resource
+
+		request = new MockHttpServletRequest("GET", file);
+		resolved = chain.resolveResource(request, file, this.locations);
+
+		assertFalse(resolved instanceof HttpResource);
+	}
+
 	@Test
 	public void resolveResourceMatchingEncoding() {
 		Resource resource = Mockito.mock(Resource.class);

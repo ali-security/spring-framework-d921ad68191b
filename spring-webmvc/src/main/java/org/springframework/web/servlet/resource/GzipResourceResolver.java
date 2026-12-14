@@ -68,8 +68,7 @@ public class GzipResourceResolver extends AbstractResourceResolver {
 	}
 
 	private boolean isGzipAccepted(HttpServletRequest request) {
-		String value = request.getHeader("Accept-Encoding");
-		return (value != null && value.toLowerCase().contains("gzip"));
+		return EncodedResourceResolver.parseAcceptEncoding(request).contains("gzip");
 	}
 
 	@Override

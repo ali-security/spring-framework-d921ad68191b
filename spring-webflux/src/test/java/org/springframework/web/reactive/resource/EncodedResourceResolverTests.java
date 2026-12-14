@@ -24,6 +24,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.zip.GZIPOutputStream;
@@ -38,6 +39,7 @@ import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.HttpHeaders;
+import org.springframework.lang.Nullable;
 import org.springframework.mock.http.server.reactive.test.MockServerHttpRequest;
 import org.springframework.mock.web.test.server.MockServerWebExchange;
 import org.springframework.util.FileCopyUtils;
@@ -76,6 +78,22 @@ public class EncodedResourceResolverTests {
 		GZIPOutputStream out = new GZIPOutputStream(new FileOutputStream(gzFile));
 		FileCopyUtils.copy(resource.getInputStream(), out);
 		gzFile.deleteOnExit();
+	}
+
+	/**
+	 * Create a ".br" variant next to the given file. The content is not
+	 * actually Brotli-compressed, since resolution only checks for existence.
+	 */
+	static void createBrFile(String filePath) throws IOException {
+		Resource location = new ClassPathResource("test/", EncodedResourceResolverTests.class);
+		Resource resource = new FileSystemResource(location.createRelative(filePath).getFile());
+
+		Path brFilePath = Paths.get(resource.getFile().getAbsolutePath() + ".br");
+		Files.deleteIfExists(brFilePath);
+
+		File brFile = Files.createFile(brFilePath).toFile();
+		FileCopyUtils.copy(resource.getInputStream(), new FileOutputStream(brFile));
+		brFile.deleteOnExit();
 	}
 
 
@@ -156,6 +174,116 @@ public class EncodedResourceResolverTests {
 		assertFalse(resolved instanceof HttpResource);
 	}
 
+	@Test  // CVE-2026-22741
+	public void resolveWithContentCodingAsSubstringIsNotAccepted() {
+
+		String file = "js/foo.js";
+
+		List<String> hostileHeaders = Arrays.asList(
+				"notgzip", "gzipx", "x-gzip", "gzip-9", "\"gzip\"", "not-gzip;q=1",
+				"brotli", "abr", "br-fake", "xbr", "gzipbr");
+
+		for (String header : hostileHeaders) {
+			MockServerWebExchange exchange = MockServerWebExchange.from(
+					MockServerHttpRequest.get("").header("Accept-Encoding", header));
+
+			Resource actual = encodingChain().resolveResource(exchange, file, this.locations).block(TIMEOUT);
+
+			assertEquals("Accept-Encoding: " + header,
+					getResource(file).getDescription(), actual.getDescription());
+			assertFalse("Accept-Encoding: " + header, actual instanceof HttpResource);
+		}
+	}
+
+	@Test  // CVE-2026-22741
+	public void resolveWithBrContentCodingAsSubstringIsNotAccepted() throws IOException {
+
+		String file = "js/bar.js";
+		createBrFile(file);
+
+		// The "br" variant exists and is served for an exact "br" coding
+
+		MockServerWebExchange exchange = MockServerWebExchange.from(
+				MockServerHttpRequest.get("").header("Accept-Encoding", "br"));
+		Resource actual = encodingChain().resolveResource(exchange, file, this.locations).block(TIMEOUT);
+
+		assertEquals(getResource(file + ".br").getDescription(), actual.getDescription());
+		assertTrue(actual instanceof HttpResource);
+
+		// Codings that merely contain "br" must not select it
+
+		List<String> hostileHeaders = Arrays.asList("brotli", "abr", "br-fake", "xbr", "notbr", "\"br\"");
+
+		for (String header : hostileHeaders) {
+			exchange = MockServerWebExchange.from(
+					MockServerHttpRequest.get("").header("Accept-Encoding", header));
+
+			actual = encodingChain().resolveResource(exchange, file, this.locations).block(TIMEOUT);
+
+			assertEquals("Accept-Encoding: " + header,
+					getResource(file).getDescription(), actual.getDescription());
+			assertFalse("Accept-Encoding: " + header, actual instanceof HttpResource);
+		}
+	}
+
+	@Test  // CVE-2026-22741
+	public void resolveWithContentCodingAsSubstringDoesNotPoisonCache() {
+
+		String file = "js/foo.js";
+
+		// 1. Attacker sends a coding that merely contains a supported coding
+
+		MockServerWebExchange exchange = MockServerWebExchange.from(
+				MockServerHttpRequest.get("").header("Accept-Encoding", "x-gzip"));
+		Resource resolved = this.resolver.resolveResource(exchange, file, this.locations).block(TIMEOUT);
+
+		assertEquals(getResource(file).getDescription(), resolved.getDescription());
+		assertFalse(resolved instanceof HttpResource);
+
+		// 2. Victim sends no Accept-Encoding at all and must not get the encoded variant
+
+		exchange = MockServerWebExchange.from(MockServerHttpRequest.get(""));
+		resolved = this.resolver.resolveResource(exchange, file, this.locations).block(TIMEOUT);
+
+		assertEquals(getResource(file).getDescription(), resolved.getDescription());
+		assertFalse(resolved instanceof HttpResource);
+	}
+
+	@Test  // CVE-2026-22741
+	public void resolveGzippedWithQualityValuesAndMultipleCodings() {
+
+		String file = "js/foo.js";
+
+		List<String> acceptedHeaders = Arrays.asList(
+				"gzip", "GZIP", "gzip;q=0.8", "deflate, gzip", "deflate, gzip;q=0.5 , identity",
+				" gzip ; a=b ", "br;q=0.1, gzip;q=0.9");
+
+		for (String header : acceptedHeaders) {
+			MockServerWebExchange exchange = MockServerWebExchange.from(
+					MockServerHttpRequest.get("").header("Accept-Encoding", header));
+
+			Resource actual = encodingChain().resolveResource(exchange, file, this.locations).block(TIMEOUT);
+
+			assertEquals("Accept-Encoding: " + header,
+					getResource(file + ".gz").getDescription(), actual.getDescription());
+			assertTrue("Accept-Encoding: " + header, actual instanceof HttpResource);
+		}
+	}
+
+	@Test  // CVE-2026-22741
+	public void parseAcceptEncoding() {
+		assertTrue(parseAcceptEncoding(null).isEmpty());
+		assertTrue(parseAcceptEncoding("").isEmpty());
+		assertTrue(parseAcceptEncoding("   ").isEmpty());
+		assertEquals(Collections.singletonList("gzip"), parseAcceptEncoding("gzip"));
+		assertEquals(Collections.singletonList("gzip"), parseAcceptEncoding("GZIP"));
+		assertEquals(Collections.singletonList("gzip"), parseAcceptEncoding("gzip;q=0.8"));
+		assertEquals(Arrays.asList("gzip", "deflate", "br"),
+				parseAcceptEncoding(" gzip ; a=b  , deflate ,  br  ; c=d "));
+		assertEquals(Collections.singletonList("x-gzip"), parseAcceptEncoding("x-gzip"));
+		assertEquals(Arrays.asList("notgzip", "brotli"), parseAcceptEncoding("notgzip, brotli"));
+	}
+
 	@Test  // SPR-13149
 	public void resolveWithNullRequest() {
 
@@ -164,6 +292,21 @@ public class EncodedResourceResolverTests {
 
 		assertEquals(getResource(file).getDescription(), resolved.getDescription());
 		assertEquals(getResource(file).getFilename(), resolved.getFilename());
+	}
+
+	private static List<String> parseAcceptEncoding(@Nullable String header) {
+		MockServerHttpRequest.BaseBuilder<?> builder = MockServerHttpRequest.get("");
+		if (header != null) {
+			builder = builder.header("Accept-Encoding", header);
+		}
+		return EncodedResourceResolver.parseAcceptEncoding(MockServerWebExchange.from(builder));
+	}
+
+	private ResourceResolverChain encodingChain() {
+		List<ResourceResolver> resolvers = new ArrayList<>();
+		resolvers.add(new EncodedResourceResolver());
+		resolvers.add(new PathResourceResolver());
+		return new DefaultResourceResolverChain(resolvers);
 	}
 
 	private Resource getResource(String filePath) {
